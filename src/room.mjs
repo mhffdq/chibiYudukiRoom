@@ -1029,7 +1029,7 @@ const ACTS = {
   // durations ~2-3x the previous version; sub-motion switches extend the stay
   work:   { approach: [-0.1, -3.8], spot: [CHAIR.x, CHAIR.z + 0.08], yaw: 0, sit: 1.02, dur: [24, 42], w: 3 },
   bed:    { approach: [BED.x - 1.85, BED.z + 0.7], spot: [BED.x - 0.15, BED.z + 0.5], yaw: 0, lie: true, dur: [22, 38], w: 2 },
-  sofa:   { approach: [-2.0, 1.7], spot: [SOFA.x - 0.7, SOFA.z + 0.02], yaw: 0, sit: 1.2, dur: [20, 34], w: 2 },
+  sofa:   { approach: [SOFA.x - 0.7, SOFA.z + 0.87], spot: [SOFA.x - 0.7, SOFA.z + 0.02], yaw: 0, sit: 1.2, dur: [20, 34], w: 2 },
   shelf:  { approach: [-4.35, -0.7], spot: [-4.8, -1.65], yaw: 0.25, dur: [12, 20], w: 2 },
   window: { approach: [0.45, -3.65], spot: [-0.35, -3.75], yaw: 0.35, dur: [12, 20], w: 1.5 },
   table:  { approach: [-2.15, 1.35], spot: [-3.6, 1.35], yaw: 0, sit: 0.52, dur: [16, 28], w: 1.5 },
@@ -1130,7 +1130,20 @@ function chooseAct(exclude) {
   for (const n of names) { r -= wOf(n); if (r <= 0) return n; }
   return 'wander';
 }
+// The strip between the sofa front and the coffee table is too narrow for
+// the pathfinding grid (inflated obstacles overlap there), so sofa trips
+// route through a hand-picked entry corner, then walk the strip in front
+// of the sofa to the seat. Without this she stopped far west of the sofa
+// and slid sideways into the seat.
+const SOFA_FRONT_Z = SOFA.z + 0.87;
+function sofaEntry() {
+  // west end only: the east/south-east pocket is sealed off by inflated
+  // obstacles (sofa + coffee table + lamp + dresser), so A* cannot route
+  // through it and would fall back to a straight line through furniture.
+  return [[0.4, 1.3], [0.4, SOFA_FRONT_Z]];
+}
 function goAct(name) {
+  const prevAct = actName, prevMode = mode;
   actName = name; subName = ''; seqList = null;
   if (name === 'eat' || name === 'wash') carryPlate = true;
   else if (name !== 'cook') { carryPlate = false; plate.visible = false; }
@@ -1138,7 +1151,17 @@ function goAct(name) {
   walkPhone = !carryPlate && rnd() < 0.3;   // sometimes walks while looking at the phone
   const a = ACTS[name];
   const dest = name === 'wander' ? randomFreePoint() : a.approach;
-  path = findPath(pos.x, pos.y, dest[0], dest[1]);
+  if (name === 'sofa') {
+    const via = sofaEntry();
+    path = [...findPath(pos.x, pos.y, via[0][0], via[0][1]), via[1], dest];
+  } else if (prevAct === 'sofa' && prevMode === 'act') {
+    // leave the same way: out to the strip in front, then around a corner
+    const via = sofaEntry();
+    path = [[pos.x, SOFA_FRONT_Z], via[1], via[0],
+            ...findPath(via[0][0], via[0][1], dest[0], dest[1])];
+  } else {
+    path = findPath(pos.x, pos.y, dest[0], dest[1]);
+  }
   pathI = 0; mode = 'walk';
   walkSpeed = rand(1.25, 1.75) * (walkPhone ? 0.8 : 1);
 }
@@ -1402,20 +1425,33 @@ function animate() {
     actT += dt; subT += dt;
     const pt = poseTargets();
     sitHipY = pt.sitHipY; lieHipY = pt.lieHipY;
+    let settling = false;
     if (pt.spot) {
       const spotDist = Math.hypot(pt.spot[0] - pos.x, pt.spot[1] - pos.y);
-      pos.x = lerp(pos.x, pt.spot[0], Math.min(1, dt * 3.5));
-      pos.y = lerp(pos.y, pt.spot[1], Math.min(1, dt * 3.5));
-      yaw = angLerp(yaw, pt.yaw ?? 0, Math.min(1, dt * 4));
-      if (spotDist > 0.16 && sitAmt < 0.3 && lieAmt < 0.3) {
-        moving = 1; walkPhase += dt * 2.6;
+      // arriving at the sofa: step in standing until close to the seat,
+      // only then start sitting/lying (no long slide into place). Sub-motion
+      // switches while already seated/lying keep the old scoot.
+      settling = actName === 'sofa' && spotDist > 0.42 && sitAmt < 0.5 && lieAmt < 0.5;
+      if (settling) {
+        const dx = pt.spot[0] - pos.x, dz = pt.spot[1] - pos.y;
+        const step = Math.min(spotDist, dt * 1.15);
+        pos.x += dx / spotDist * step; pos.y += dz / spotDist * step;
+        yaw = angLerp(yaw, Math.atan2(dx, dz), Math.min(1, dt * 6));
+        moving = 1; walkPhase += step * 1.9;
+      } else {
+        pos.x = lerp(pos.x, pt.spot[0], Math.min(1, dt * 3.5));
+        pos.y = lerp(pos.y, pt.spot[1], Math.min(1, dt * 3.5));
+        yaw = angLerp(yaw, pt.yaw ?? 0, Math.min(1, dt * 4));
+        if (spotDist > 0.16 && sitAmt < 0.3 && lieAmt < 0.3) {
+          moving = 1; walkPhase += dt * 2.6;
+        }
       }
     } else {
       yaw = angLerp(yaw, 0.45, Math.min(1, dt * 1.6));  // idle: turn to camera side
     }
     const approach = (v, target, rate) => clamp(v + clamp(target - v, -dt * rate, dt * rate), 0, 1);
-    sitAmt = approach(sitAmt, pt.sit, 1.8);
-    lieAmt = approach(lieAmt, pt.lie, 1.3);
+    sitAmt = approach(sitAmt, settling ? 0 : pt.sit, 1.8);
+    lieAmt = approach(lieAmt, settling ? 0 : pt.lie, 1.3);
     rollAmt = approach(rollAmt, pt.roll, 1.4);
     proneAmt = approach(proneAmt, pt.prone, 1.4);
     crouchAmt = approach(crouchAmt, pt.crouch, 2.4);
